@@ -18,17 +18,9 @@ SONAR_PROJECT_KEY = ""
 GITOPS_ENV = ""
 IMAGE_TAG = ""
 IMAGE_DIGEST = ""
-OPENSHIFT_NAMESPACE = ""
 
 pipeline {
-    agent {
-        kubernetes {
-            cloud 'openshift'
-            inheritFrom 'java-maven'
-            agentContainer 'maven'
-            agentInjection true
-        }
-    }
+    agent { label 'java-maven' }
 
     options {
         timestamps()
@@ -39,6 +31,9 @@ pipeline {
 
     parameters {
         choice(name: 'BRANCH', choices: ['develop', 'uat', 'preprod', 'main'], description: 'Git Branch to be used by the build')
+        booleanParam(name: 'SONAR', defaultValue: true, description: 'Analyse SonarCloud et Quality Gate bloquant')
+        booleanParam(name: 'PUSH_ECR', defaultValue: false, description: 'Pousser l image dans Amazon ECR')
+        booleanParam(name: 'DEPLOY', defaultValue: false, description: 'Ecrire le tag dans gitops-platform (exige PUSH_ECR)')
     }
 
     stages {
@@ -156,6 +151,7 @@ pipeline {
         }
 
         stage('Sonar Code analysis') {
+            when { expression { params.SONAR } }
             steps {
                 configFileProvider([configFile(fileId: 'nexus-maven-settings', variable: 'MAVEN_SETTINGS')]) {
                     withCredentials([usernamePassword(credentialsId: 'nexus-credentials', usernameVariable: 'NEXUS_USERNAME', passwordVariable: 'NEXUS_PASSWORD')]) {
@@ -344,37 +340,38 @@ jenkins.buildNumber=${env.BUILD_NUMBER}
             }
         }
 
-        // Image = jar verifie (SHA-256 identique a Nexus) + Dockerfile, via BuildConfig binaire OpenShift.
-        // Poussee dans le registry interne (ImageStream). Tag immuable : <version>-<sha commit>-b<build>.
+        // Image = jar verifie (SHA-256 identique a Nexus) + Dockerfile, construite par docker build sur l'agent.
+        // Poussee dans Amazon ECR si PUSH_ECR. Tag immuable : <version>-<sha commit>-b<build>.
         stage('Build Image') {
             steps {
                 script {
                     def gitShort = sh(script: 'git rev-parse --short=7 HEAD', returnStdout: true).trim()
                     IMAGE_TAG = "${VERSION}-${gitShort}-b${env.BUILD_NUMBER}".toString()
-                    OPENSHIFT_NAMESPACE = sh(script: 'cat /var/run/secrets/kubernetes.io/serviceaccount/namespace', returnStdout: true).trim()
-
                     sh """
                         rm -rf target/image-context && mkdir -p target/image-context
                         cp ${ARTIFACT_FILE} target/image-context/app.jar
                         cp cicd/openshift/Dockerfile target/image-context/Dockerfile
+                        docker build -t myc/${GITOPS_APP}:${IMAGE_TAG} target/image-context
                     """
+                    IMAGE_DIGEST = sh(script: "docker image inspect --format '{{.Id}}' myc/${GITOPS_APP}:${IMAGE_TAG}", returnStdout: true).trim()
+                }
+            }
+        }
 
-                    withEnv(["IMAGE_NAME=${GITOPS_APP}", "IMAGE_TAG=${IMAGE_TAG}"]) {
-                        container('oc') {
-                            sh '''
-                                set -eu
-                                oc apply -f cicd/openshift/build.yaml
-                                oc start-build "bc/${IMAGE_NAME}" --from-dir=target/image-context --follow --wait
-                                oc tag "${IMAGE_NAME}:latest" "${IMAGE_NAME}:${IMAGE_TAG}"
-                                oc get istag "${IMAGE_NAME}:${IMAGE_TAG}" -o jsonpath='{.image.metadata.name}' > target/image-digest.txt
-                            '''
-                        }
+        stage('Push ECR') {
+            when { expression { params.PUSH_ECR } }
+            steps {
+                withCredentials([usernamePassword(credentialsId: 'aws-ecr-credentials', usernameVariable: 'AWS_ACCESS_KEY_ID', passwordVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+                    withEnv(["IMAGE=${GITOPS_APP}:${IMAGE_TAG}"]) {
+                        sh '''
+                            set -eu
+                            : "${ECR_REGISTRY:?ECR_REGISTRY absent}"
+                            trap 'docker logout "$ECR_REGISTRY" >/dev/null' EXIT
+                            aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+                            docker tag "myc/$IMAGE" "$ECR_REGISTRY/myc/$IMAGE"
+                            docker push "$ECR_REGISTRY/myc/$IMAGE"
+                        '''
                     }
-                    IMAGE_DIGEST = readFile('target/image-digest.txt').trim()
-                    if (!IMAGE_DIGEST) {
-                        error("Image ${GITOPS_APP}:${IMAGE_TAG} introuvable dans le registry apres le build")
-                    }
-                    echo "Image poussee : ${OPENSHIFT_NAMESPACE}/${GITOPS_APP}:${IMAGE_TAG} (${IMAGE_DIGEST})"
                 }
             }
         }
@@ -383,6 +380,7 @@ jenkins.buildNumber=${env.BUILD_NUMBER}
         //   develop -> overlays/dev  : commit direct sur main (deploiement automatique)
         //   autres  -> branche promote/... a merger par PR (uat, preprod, prod)
         stage('Update GitOps') {
+            when { expression { params.DEPLOY && params.PUSH_ECR } }
             steps {
                 script {
                     def envByBranch = [develop: 'dev', uat: 'uat', preprod: 'preprod', main: 'prod']
@@ -445,7 +443,7 @@ EOF
 
                     def gitopsCommit = readFile('target/gitops-commit.txt').trim()
                     def imageVersion = """\
-image=image-registry.openshift-image-registry.svc:5000/${OPENSHIFT_NAMESPACE}/${GITOPS_APP}
+image=${env.ECR_REGISTRY}/myc/${GITOPS_APP}
 tag=${IMAGE_TAG}
 digest=${IMAGE_DIGEST}
 gitops.environment=${GITOPS_ENV}
